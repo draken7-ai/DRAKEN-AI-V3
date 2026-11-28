@@ -1,29 +1,35 @@
+
 import os
 import re
 import ast
 import json
 import time
-import sqlite3
+import math
+import psycopg
+from database import connect, setup_database
 import hashlib
 import secrets
 import operator
+import random
+import threading
 import multiprocessing
-from datetime import datetime
-from concurrent.futures import ProcessPoolExecutor
+
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 from http.cookies import SimpleCookie
+from concurrent.futures import ProcessPoolExecutor
 
 # ==========================================
-# DRAKEN AI V3.0 - CORE CONFIGURATION
+# DRAKEN AI V3.1 - CORE CONFIGURATION
 # ==========================================
 
-APP_NAME = "DRAKEN AI"
-ASSISTANT_NAME = "Drakenjr"
-VERSION = "3.0"
+APP_NAME = "draken ai"
+ASSISTANT_NAME = "drakenjr"
+VERSION = "3.1"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, "draken_v3.db")
+DB_FILE = None
 
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", 8010))
@@ -32,64 +38,18 @@ CPU_COUNT = os.cpu_count() or 1
 WORKER_COUNT = max(1, min(CPU_COUNT, 4))
 
 SESSIONS = {}
-SESSION_LOCK = __import__("threading").Lock()
+SESSION_LOCK = threading.Lock()
 EXECUTOR = None
 
+PASSWORD_ITERATIONS = 310000
+SESSION_LIFETIME = 86400
+
 # ==========================================
-# DATABASE
+# POSTGRESQL DATABASE
 # ==========================================
 
-def connect():
-    db = sqlite3.connect(DB_FILE, timeout=20)
-    db.row_factory = sqlite3.Row
-    return db
-
-
-def setup_database():
-    with connect() as db:
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            salt TEXT NOT NULL,
-            password TEXT NOT NULL,
-            role TEXT NOT NULL,
-            created TEXT NOT NULL
-        )
-        """)
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            question TEXT NOT NULL,
-            answer TEXT NOT NULL,
-            created TEXT NOT NULL
-        )
-        """)
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            task TEXT NOT NULL,
-            completed INTEGER DEFAULT 0,
-            created TEXT NOT NULL
-        )
-        """)
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS notes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            title TEXT NOT NULL,
-            content TEXT NOT NULL,
-            created TEXT NOT NULL
-        )
-        """)
-
-        db.commit()
-
+# Connection and schema setup are provided by database.py.
+# All database operations use Supabase PostgreSQL.
 
 # ==========================================
 # PASSWORD SECURITY
@@ -100,69 +60,94 @@ def hash_password(password, salt):
         "sha256",
         password.encode("utf-8"),
         salt.encode("utf-8"),
-        200000
+        PASSWORD_ITERATIONS
     ).hex()
 
 
-def register_user(username, password):
+# ==========================================
+# TIME HELPERS
+# ==========================================
+
+def current_time():
+    return datetime.now(timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+
+print("draken ai v3.1 core loaded")
+
+
+# ==========================================
+# DRAKEN AI V3.1 - ACCOUNT SYSTEM
+# ==========================================
+
+
+
+def create_user(username, password):
     username = username.strip()
 
     if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", username):
-        return False, "Username must be 3-20 letters, numbers or underscores."
+        return False, "Username must be 3-20 characters."
 
     if len(password) < 8:
-        return False, "Password must contain at least 8 characters."
+        return False, "Password must be at least 8 characters."
 
-    with connect() as db:
-        existing = db.execute(
-            "SELECT id FROM users WHERE username=?",
-            (username,)
-        ).fetchone()
+    salt = secrets.token_hex(16)
+    password_hash = hash_password(password, salt)
 
-        if existing:
-            return False, "That username is already registered."
+    try:
+        with connect() as db:
+            db.execute(
+                "SELECT pg_advisory_xact_lock(310031)"
+            )
 
-        total = db.execute(
-            "SELECT COUNT(*) AS n FROM users"
-        ).fetchone()["n"]
+            count = db.execute(
+                "SELECT COUNT(*) AS total FROM users"
+            ).fetchone()["total"]
 
-        role = "OWNER" if total == 0 else "MEMBER"
-        salt = secrets.token_hex(16)
-        password_hash = hash_password(password, salt)
+            role = "BOSS" if count == 0 else "MEMBER"
 
-        db.execute("""
-            INSERT INTO users
-            (username, salt, password, role, created)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            username,
-            salt,
-            password_hash,
-            role,
-            datetime.now().isoformat(timespec="seconds")
-        ))
+            db.execute("""
+                INSERT INTO users
+                (username, salt, password, role, created)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (
+                username,
+                salt,
+                password_hash,
+                role,
+                current_time()
+            ))
 
-        db.commit()
+        return True, role
 
-    return True, role
+    except psycopg.errors.UniqueViolation:
+        return False, "Username already exists."
+
+    except psycopg.Error:
+        return False, "Account could not be created."
 
 
 def login_user(username, password):
+    username = username.strip()
+
     with connect() as db:
-        user = db.execute(
-            "SELECT * FROM users WHERE username=?",
-            (username.strip(),)
-        ).fetchone()
+        user = db.execute("""
+            SELECT username, salt, password, role
+            FROM users
+            WHERE username = %s
+        """, (username,)).fetchone()
 
     if not user:
-        return None
+        return False, "Invalid username or password."
 
-    entered_hash = hash_password(password, user["salt"])
+    submitted_hash = hash_password(password, user["salt"])
 
     if not secrets.compare_digest(
-        entered_hash, user["password"]
+        submitted_hash,
+        user["password"]
     ):
-        return None
+        return False, "Invalid username or password."
 
     token = secrets.token_urlsafe(32)
 
@@ -170,188 +155,220 @@ def login_user(username, password):
         SESSIONS[token] = {
             "username": user["username"],
             "role": user["role"],
-            "created": time.time()
+            "expires": time.time() + SESSION_LIFETIME
         }
 
-    return token
+    return True, token
 
 
-def get_user(token):
+def get_session(token):
     if not token:
         return None
 
     with SESSION_LOCK:
         session = SESSIONS.get(token)
 
-    if not session:
-        return None
+        if not session:
+            return None
 
-    # Expire sessions after 24 hours.
-    if time.time() - session["created"] > 86400:
-        with SESSION_LOCK:
+        if session["expires"] < time.time():
             SESSIONS.pop(token, None)
-        return None
+            return None
 
-    return session
+        return dict(session)
 
 
 def logout_user(token):
+    if not token:
+        return
+
     with SESSION_LOCK:
         SESSIONS.pop(token, None)
 
 
+def require_boss(session):
+    return bool(
+        session and session.get("role") == "BOSS"
+    )
+
+
+def require_login(session):
+    return bool(session and session.get("username"))
+
+
+print("draken ai v3.1 account system loaded")
+
+
 # ==========================================
-# SAFE CALCULATOR
+# DRAKEN AI V3.1 - AI CORE
 # ==========================================
 
-def calculate(expression):
-    operations = {
+JOKES = [
+    "Why did the computer get cold? It left its Windows open!",
+    "Why do programmers prefer dark mode? Because light attracts bugs!",
+    "Why was the math book sad? It had too many problems!"
+]
+
+FACTS = [
+    "The human brain contains billions of neurons.",
+    "Octopuses have three hearts.",
+    "A day on Venus is longer than its year.",
+    "Honeybees communicate using movements called waggle dances."
+]
+
+MOTIVATION = [
+    "Small progress every day creates big results.",
+    "Every expert was once a beginner.",
+    "Keep learning, keep building, keep improving.",
+    "Your next attempt can teach you something valuable."
+]
+
+VOCABULARY = [
+    {
+        "word": "Resilient",
+        "meaning": "Able to recover after difficulties.",
+        "example": "She remained resilient while learning programming.",
+        "type": "Adjective"
+    },
+    {
+        "word": "Innovate",
+        "meaning": "To introduce a new idea or method.",
+        "example": "Developers innovate by solving problems.",
+        "type": "Verb"
+    },
+    {
+        "word": "Curious",
+        "meaning": "Eager to learn or discover something.",
+        "example": "A curious student asks useful questions.",
+        "type": "Adjective"
+    }
+]
+
+
+def safe_calculate(expression):
+    allowed = {
         ast.Add: operator.add,
         ast.Sub: operator.sub,
         ast.Mult: operator.mul,
         ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
         ast.Mod: operator.mod,
         ast.Pow: operator.pow,
         ast.USub: operator.neg,
         ast.UAdd: operator.pos
     }
 
-    if len(expression) > 150:
-        raise ValueError("Expression is too long.")
+    try:
+        tree = ast.parse(expression, mode="eval")
 
-    def evaluate(node):
-        if isinstance(node, ast.Expression):
-            return evaluate(node.body)
+        def evaluate(node):
+            if isinstance(node, ast.Expression):
+                return evaluate(node.body)
 
-        if isinstance(node, ast.Constant):
-            if type(node.value) in (int, float):
-                return node.value
+            if isinstance(node, ast.Constant):
+                if isinstance(node.value, (int, float)):
+                    return node.value
+                raise ValueError("Invalid number")
 
-        if isinstance(node, ast.BinOp):
-            if type(node.op) not in operations:
-                raise ValueError("Unsupported operator.")
+            if isinstance(node, ast.BinOp):
+                if type(node.op) not in allowed:
+                    raise ValueError("Operator not allowed")
 
-            left = evaluate(node.left)
-            right = evaluate(node.right)
+                left = evaluate(node.left)
+                right = evaluate(node.right)
 
-            if isinstance(node.op, ast.Pow) and abs(right) > 8:
-                raise ValueError("Power is too large.")
+                if isinstance(node.op, ast.Pow):
+                    if abs(right) > 10:
+                        raise ValueError("Power limit exceeded")
 
-            result = operations[type(node.op)](left, right)
+                result = allowed[type(node.op)](left, right)
 
-            if abs(result) > 10**15:
-                raise ValueError("Result is too large.")
+                if abs(result) > 10**100:
+                    raise ValueError("Result too large")
 
-            return result
+                return result
 
-        if isinstance(node, ast.UnaryOp):
-            if type(node.op) not in operations:
-                raise ValueError("Unsupported operator.")
-            return operations[type(node.op)](
-                evaluate(node.operand)
-            )
+            if isinstance(node, ast.UnaryOp):
+                if type(node.op) not in allowed:
+                    raise ValueError("Operator not allowed")
+                return allowed[type(node.op)](
+                    evaluate(node.operand)
+                )
 
-        raise ValueError("Invalid calculation.")
+            raise ValueError("Invalid expression")
 
-    tree = ast.parse(expression, mode="eval")
-    return evaluate(tree)
+        result = evaluate(tree)
 
+        if not math.isfinite(float(result)):
+            raise ValueError("Invalid result")
 
-# ==========================================
-# MULTI-PROCESSOR WORKERS
-# ==========================================
+        return str(result)
 
-def processor_job(job):
-    """Runs independent background jobs in worker processes."""
+    except ZeroDivisionError:
+        return "Cannot divide by zero."
 
-    action = job.get("action", "")
-
-    if action == "summarize":
-        text = job.get("text", "")
-        sentences = re.split(r"(?<=[.!?])\s+", text.strip())
-        return " ".join(sentences[:3]) or "Nothing to summarize."
-
-    if action == "word_count":
-        text = job.get("text", "")
-        return {
-            "words": len(text.split()),
-            "characters": len(text),
-            "lines": len(text.splitlines())
-        }
-
-    if action == "system":
-        return {
-            "cpu_cores": os.cpu_count() or 1,
-            "workers": WORKER_COUNT,
-            "python": __import__("sys").version.split()[0]
-        }
-
-    return "Unknown processor job."
+    except Exception:
+        return "Invalid calculation."
 
 
-def start_processors():
-    global EXECUTOR
-    EXECUTOR = ProcessPoolExecutor(
-        max_workers=WORKER_COUNT
+def drakenjr_reply(message, username="User"):
+    text = message.strip()
+    lower = text.lower()
+
+    if not text:
+        return "Please enter a message."
+
+    if any(word in lower for word in ["hello", "hi", "hey"]):
+        return (
+            f"Hello {username}! I am drakenjr, "
+            "your draken ai assistant. How can I help?"
+        )
+
+    if "your name" in lower:
+        return "I am drakenjr, the AI assistant of draken ai v3.1."
+
+    if "joke" in lower:
+        return random.choice(JOKES)
+
+    if "fact" in lower:
+        return random.choice(FACTS)
+
+    if "motivat" in lower:
+        return random.choice(MOTIVATION)
+
+    if "word of the day" in lower or "vocabulary" in lower:
+        word = random.choice(VOCABULARY)
+        return (
+            f"{word['word']} ({word['type']}): "
+            f"{word['meaning']} Example: {word['example']}"
+        )
+
+    if lower.startswith("calculate "):
+        expression = text[10:].strip()
+        return "Result: " + safe_calculate(expression)
+
+    if "thank" in lower:
+        return "You're welcome! What would you like to work on next?"
+
+    if "help" in lower:
+        return (
+            "I can help with greetings, calculations, jokes, "
+            "facts, motivation and vocabulary. "
+            "Advanced AI features require a configured AI provider."
+        )
+
+    return (
+        "I understand your message. My basic offline engine is "
+        "still developing. Advanced conversation and reasoning "
+        "will be connected through an AI provider."
     )
 
 
-def run_processor(job):
-    if EXECUTOR is None:
-        return processor_job(job)
-
-    try:
-        return EXECUTOR.submit(
-            processor_job, job
-        ).result(timeout=15)
-    except Exception:
-        return processor_job(job)
+print("draken ai v3.1 AI core loaded")
 
 
 # ==========================================
-# END OF PART 1
-# ==========================================
-
-
-# ==========================================
-# PART 2 - DRAKENJR INTELLIGENCE ENGINE
-# ==========================================
-
-import random
-
-JOKES = [
-    "Why did the computer go to school? To improve its byte!",
-    "Why was the computer cold? It left its Windows open!",
-    "Why did the programmer quit? Because they didn't get arrays!",
-    "What is a computer's favourite snack? Microchips!"
-]
-
-FACTS = [
-    "Octopuses have three hearts.",
-    "A day on Venus is longer than its year.",
-    "Honey can remain edible for a very long time when stored properly.",
-    "Some bamboo species can grow very quickly.",
-    "The Moon is slowly moving away from Earth."
-]
-
-MOTIVATION = [
-    "Every expert was once a beginner. Keep learning!",
-    "Small steps every day create big achievements.",
-    "Your ideas can become reality through patience and practice.",
-    "Mistakes are opportunities to improve.",
-    "Keep building. Your progress matters!"
-]
-
-WORDS = [
-    ("Innovation", "Introducing a new idea or method."),
-    ("Resilience", "The ability to recover from difficulties."),
-    ("Curiosity", "A strong desire to learn."),
-    ("Creativity", "The ability to develop original ideas.")
-]
-
-
-# ==========================================
-# CHAT MEMORY
+# DRAKEN AI V3.1 - SMART TOOLS
 # ==========================================
 
 def save_history(username, question, answer):
@@ -359,71 +376,105 @@ def save_history(username, question, answer):
         db.execute("""
             INSERT INTO history
             (username, question, answer, created)
-            VALUES (?, ?, ?, ?)
-        """, (
-            username,
-            question[:4000],
-            answer[:8000],
-            datetime.now().isoformat(timespec="seconds")
-        ))
-        db.commit()
+            VALUES (%s, %s, %s, %s)
+        """, (username, question, answer, current_time()))
 
 
-def get_history(username, limit=30):
+def get_history(username, limit=50):
     with connect() as db:
         rows = db.execute("""
-            SELECT question, answer, created
+            SELECT id, question, answer, created
             FROM history
-            WHERE username=?
+            WHERE username = %s
             ORDER BY id DESC
-            LIMIT ?
+            LIMIT %s
         """, (username, limit)).fetchall()
 
-    return [dict(row) for row in reversed(rows)]
+    return [dict(row) for row in rows]
 
 
 def clear_history(username):
     with connect() as db:
         db.execute(
-            "DELETE FROM history WHERE username=?",
+            "DELETE FROM history WHERE username = %s",
             (username,)
         )
-        db.commit()
 
 
-# ==========================================
-# PERSONAL NOTES
-# ==========================================
+def add_task(username, task):
+    task = task.strip()
 
-def add_note(username, title, content):
-    title = title.strip()[:100]
-    content = content.strip()[:10000]
-
-    if not title or not content:
-        return False, "Enter a title and note."
+    if not task:
+        return False, "Task cannot be empty."
 
     with connect() as db:
-        db.execute("""
+        cursor = db.execute("""
+            INSERT INTO tasks
+            (username, task, completed, created)
+            VALUES (%s, %s, 0, %s)
+            RETURNING id
+        """, (username, task, current_time()))
+
+        return True, cursor.fetchone()["id"]
+
+
+def get_tasks(username):
+    with connect() as db:
+        rows = db.execute("""
+            SELECT id, task, completed, created
+            FROM tasks
+            WHERE username = %s
+            ORDER BY completed ASC, id DESC
+        """, (username,)).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def complete_task(username, task_id):
+    with connect() as db:
+        cursor = db.execute("""
+            UPDATE tasks
+            SET completed = 1
+            WHERE id = %s AND username = %s
+        """, (task_id, username))
+
+        return cursor.rowcount > 0
+
+
+def delete_task(username, task_id):
+    with connect() as db:
+        cursor = db.execute("""
+            DELETE FROM tasks
+            WHERE id = %s AND username = %s
+        """, (task_id, username))
+
+        return cursor.rowcount > 0
+
+
+def add_note(username, title, content):
+    title = title.strip()
+    content = content.strip()
+
+    if not title or not content:
+        return False, "Title and content are required."
+
+    with connect() as db:
+        cursor = db.execute("""
             INSERT INTO notes
             (username, title, content, created)
-            VALUES (?, ?, ?, ?)
-        """, (
-            username,
-            title,
-            content,
-            datetime.now().isoformat(timespec="seconds")
-        ))
-        db.commit()
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+        """, (username, title, content, current_time()))
 
-    return True, "Note saved successfully."
+        return True, cursor.fetchone()["id"]
 
 
-def list_notes(username):
+def get_notes(username):
     with connect() as db:
         rows = db.execute("""
             SELECT id, title, content, created
             FROM notes
-            WHERE username=?
+            WHERE username = %s
             ORDER BY id DESC
         """, (username,)).fetchall()
 
@@ -432,565 +483,90 @@ def list_notes(username):
 
 def delete_note(username, note_id):
     with connect() as db:
-        db.execute("""
+        cursor = db.execute("""
             DELETE FROM notes
-            WHERE id=? AND username=?
+            WHERE id = %s AND username = %s
         """, (note_id, username))
-        db.commit()
+
+        return cursor.rowcount > 0
 
 
-# ==========================================
-# PERSONAL TASK MANAGER
-# ==========================================
+def processor_worker(job):
+    action = job.get("action", "")
+    content = str(job.get("content", ""))
 
-def add_task(username, task):
-    task = task.strip()[:500]
+    if action == "word_count":
+        words = content.split()
+        return {
+            "success": True,
+            "words": len(words),
+            "characters": len(content),
+            "lines": len(content.splitlines())
+        }
 
-    if not task:
-        return False, "Enter a task."
+    if action == "summarize":
+        sentences = re.split(r'(?<=[.!?])\s+', content.strip())
+        summary = " ".join(sentences[:3])
 
-    with connect() as db:
-        db.execute("""
-            INSERT INTO tasks
-            (username, task, completed, created)
-            VALUES (?, ?, 0, ?)
-        """, (
-            username,
-            task,
-            datetime.now().isoformat(timespec="seconds")
-        ))
-        db.commit()
+        return {
+            "success": True,
+            "summary": summary
+        }
 
-    return True, "Task added."
+    if action == "system":
+        return {
+            "success": True,
+            "cpu_cores": CPU_COUNT,
+            "workers": WORKER_COUNT,
+            "python": os.sys.version.split()[0],
+            "platform": os.name
+        }
 
-
-def list_tasks(username):
-    with connect() as db:
-        rows = db.execute("""
-            SELECT id, task, completed, created
-            FROM tasks
-            WHERE username=?
-            ORDER BY id DESC
-        """, (username,)).fetchall()
-
-    return [dict(row) for row in rows]
-
-
-def complete_task(username, task_id):
-    with connect() as db:
-        db.execute("""
-            UPDATE tasks
-            SET completed=1
-            WHERE id=? AND username=?
-        """, (task_id, username))
-        db.commit()
+    return {
+        "success": False,
+        "error": "Unknown processor job"
+    }
 
 
-def delete_task(username, task_id):
-    with connect() as db:
-        db.execute("""
-            DELETE FROM tasks
-            WHERE id=? AND username=?
-        """, (task_id, username))
-        db.commit()
+def start_processors():
+    global EXECUTOR
 
-
-# ==========================================
-# CREATOR TOOLS
-# ==========================================
-
-def create_python_template():
-    return '''# Created with DRAKEN AI
-# Python starter project
-
-def main():
-    print("Hello from Drakenjr!")
-
-if __name__ == "__main__":
-    main()
-'''
-
-
-def create_html_template():
-    return '''<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport"
-content="width=device-width, initial-scale=1.0">
-<title>My Draken Project</title>
-<style>
-body {
-    background: #090510;
-    color: #ffffff;
-    font-family: Arial, sans-serif;
-    text-align: center;
-    padding: 40px;
-}
-h1 { color: #a855f7; }
-</style>
-</head>
-<body>
-<h1>Welcome to My Project</h1>
-<p>Created with Drakenjr.</p>
-</body>
-</html>
-'''
-
-
-def creator_tool(kind):
-    kind = kind.lower().strip()
-
-    if kind == "python":
-        return create_python_template()
-
-    if kind == "html":
-        return create_html_template()
-
-    return "Available templates: python, html."
-
-
-# ==========================================
-# DRAGENJR OFFLINE INTELLIGENCE
-# ==========================================
-
-def draken_answer(message, username="User"):
-    q = message.lower().strip()
-
-    if not q:
-        return "Hello! I'm Drakenjr. What would you like to explore?"
-
-    if len(message) > 4000:
-        return "Your message is too long. Please keep it under 4000 characters."
-
-    if any(word in q.split() for word in ["hi", "hello", "hey"]):
-        return (
-            f"Hello {username}! Welcome to DRAKEN AI V3.0. "
-            "I'm Drakenjr. How can I help?"
+    if EXECUTOR is None:
+        EXECUTOR = ProcessPoolExecutor(
+            max_workers=WORKER_COUNT
         )
 
-    if "your name" in q or "who are you" in q:
-        return (
-            "I'm Drakenjr, the AI assistant inside DRAKEN AI V3.0."
-        )
 
-    if "creator" in q or "who created" in q:
-        return "DRAKEN AI is your project. Its assistant is Drakenjr."
-
-    if "time" in q or "date" in q:
-        return datetime.now().strftime(
-            "Today is %A, %d %B %Y. Time: %I:%M %p."
-        )
-
-    if "joke" in q:
-        return random.choice(JOKES)
-
-    if "fact" in q:
-        return random.choice(FACTS)
-
-    if "motivat" in q:
-        return random.choice(MOTIVATION)
-
-    if "word of the day" in q:
-        word, meaning = random.choice(WORDS)
-        return f"{word}: {meaning}"
-
-    if "help" in q:
-        return (
-            "I am Drakenjr! I can chat, calculate, tell jokes, "
-            "share facts, motivate you, summarize text, "
-            "create starter templates, and manage tasks and notes."
-        )
-
-    if "thank" in q:
-        return "You're welcome! Keep creating with DRAKEN AI."
-
-    if "how are you" in q:
-        return "I'm running and ready to help!"
-
-    if "summarize:" in q:
-        text = message.split(":", 1)[1].strip()
-        if not text:
-            return "Please provide text after 'summarize:'."
-        result = run_processor({
-            "action": "summarize",
-            "text": text
+def run_processor(action, content=""):
+    if EXECUTOR is None:
+        return processor_worker({
+            "action": action,
+            "content": content
         })
-        return "Summary: " + str(result)
 
-    if "count words:" in q:
-        text = message.split(":", 1)[1].strip()
-        result = run_processor({
-            "action": "word_count",
-            "text": text
-        })
-        return json.dumps(result)
-
-    if "python template" in q:
-        return create_python_template()
-
-    if "html template" in q:
-        return create_html_template()
-
-    if "calculate" in q:
-        expression = re.sub(
-            r"^.*?calculate\s*",
-            "",
-            message,
-            flags=re.IGNORECASE
+    try:
+        future = EXECUTOR.submit(
+            processor_worker,
+            {
+                "action": action,
+                "content": content
+            }
         )
-        try:
-            return "Result: " + str(calculate(expression))
-        except Exception:
-            return "I couldn't calculate that expression."
 
-    return (
-        f"I'm Drakenjr, {username}. I understood your message, "
-        "but my current offline knowledge is limited. "
-        "Try asking for a joke, fact, calculation, summary, "
-        "motivation, or creator template."
-    )
+        return future.result(timeout=20)
+
+    except Exception:
+        return {
+            "success": False,
+            "error": "Processor temporarily unavailable"
+        }
 
 
-def chat_with_draken(username, message):
-    answer = draken_answer(message, username)
-    save_history(username, message, answer)
-    return answer
+print("draken ai v3.1 processor engine loaded")
 
 
 # ==========================================
-# END OF PART 2
-# ==========================================
-
-
-# ==========================================
-# PART 3 - DRAKEN AI API SERVER
-# ==========================================
-
-import threading
-
-
-def json_response(handler, data, status=200):
-    raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-
-    handler.send_response(status)
-    handler.send_header(
-        "Content-Type", "application/json; charset=utf-8"
-    )
-    handler.send_header("Content-Length", str(len(raw)))
-    handler.send_header("Cache-Control", "no-store")
-    handler.send_header("X-Content-Type-Options", "nosniff")
-    handler.end_headers()
-    handler.wfile.write(raw)
-
-
-def read_json(handler):
-    length = int(handler.headers.get("Content-Length", "0"))
-
-    if length < 0 or length > 20000:
-        raise ValueError("Request is too large.")
-
-    raw = handler.rfile.read(length)
-
-    if not raw:
-        return {}
-
-    data = json.loads(raw.decode("utf-8"))
-
-    if not isinstance(data, dict):
-        raise ValueError("Invalid request format.")
-
-    return data
-
-
-def get_token(handler):
-    cookie = SimpleCookie()
-    cookie.load(handler.headers.get("Cookie", ""))
-
-    if "draken_session" in cookie:
-        return cookie["draken_session"].value
-
-    return None
-
-
-def require_user(handler):
-    return get_user(get_token(handler))
-
-
-class DrakenHandler(BaseHTTPRequestHandler):
-
-    def log_message(self, format, *args):
-        print("[DRAKEN]", format % args)
-
-    def send_html(self):
-        raw = HTML.encode("utf-8")
-
-        self.send_response(200)
-        self.send_header(
-            "Content-Type", "text/html; charset=utf-8"
-        )
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(raw)
-
-    def do_GET(self):
-        path = urlparse(self.path).path
-
-        if path == "/":
-            self.send_html()
-            return
-
-        user = require_user(self)
-
-        if path == "/api/me":
-            if not user:
-                json_response(self, {"logged_in": False}, 401)
-                return
-
-            json_response(self, {
-                "logged_in": True,
-                "username": user["username"],
-                "role": user["role"],
-                "assistant": ASSISTANT_NAME,
-                "version": VERSION
-            })
-            return
-
-        if not user:
-            json_response(self, {"error": "Login required."}, 401)
-            return
-
-        username = user["username"]
-
-        if path == "/api/history":
-            json_response(self, {
-                "history": get_history(username)
-            })
-            return
-
-        if path == "/api/tasks":
-            json_response(self, {
-                "tasks": list_tasks(username)
-            })
-            return
-
-        if path == "/api/notes":
-            json_response(self, {
-                "notes": list_notes(username)
-            })
-            return
-
-        if path == "/api/system":
-            json_response(self, {
-                "app": APP_NAME,
-                "assistant": ASSISTANT_NAME,
-                "version": VERSION,
-                "cpu_cores": CPU_COUNT,
-                "workers": WORKER_COUNT,
-                "database": os.path.exists(DB_FILE),
-                "status": "Online"
-            })
-            return
-
-        json_response(self, {"error": "Not found."}, 404)
-
-    def do_POST(self):
-        path = urlparse(self.path).path
-
-        try:
-            data = read_json(self)
-        except Exception:
-            json_response(self, {"error": "Invalid request data."}, 400)
-            return
-
-        if path == "/api/register":
-            ok, result = register_user(
-                str(data.get("username", "")),
-                str(data.get("password", ""))
-            )
-
-            if not ok:
-                json_response(self, {"error": result}, 400)
-                return
-
-            json_response(self, {
-                "success": True,
-                "role": result,
-                "message": "Account created. Please log in."
-            })
-            return
-
-        if path == "/api/login":
-            token = login_user(
-                str(data.get("username", "")),
-                str(data.get("password", ""))
-            )
-
-            if not token:
-                json_response(
-                    self, {"error": "Incorrect username or password."}, 401
-                )
-                return
-
-            self.send_response(200)
-            self.send_header(
-                "Content-Type", "application/json; charset=utf-8"
-            )
-            self.send_header("Cache-Control", "no-store")
-            self.send_header(
-                "Set-Cookie",
-                "draken_session=" + token +
-                "; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"
-            )
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "success": True,
-                "message": "Welcome to DRAKEN AI."
-            }).encode("utf-8"))
-            return
-
-        if path == "/api/logout":
-            token = get_token(self)
-            logout_user(token)
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header(
-                "Set-Cookie",
-                "draken_session=; HttpOnly; SameSite=Strict; "
-                "Path=/; Max-Age=0"
-            )
-            self.end_headers()
-            self.wfile.write(b'{"success":true}')
-            return
-
-        user = require_user(self)
-
-        if not user:
-            json_response(self, {"error": "Please log in."}, 401)
-            return
-
-        username = user["username"]
-
-        try:
-            if path == "/api/chat":
-                message = str(data.get("message", "")).strip()
-
-                if not message:
-                    raise ValueError("Enter a message.")
-
-                answer = chat_with_draken(username, message)
-
-                json_response(self, {
-                    "answer": answer,
-                    "assistant": ASSISTANT_NAME
-                })
-                return
-
-            if path == "/api/calculate":
-                expression = str(data.get("expression", ""))
-
-                result = calculate(expression)
-
-                json_response(self, {"result": result})
-                return
-
-            if path == "/api/task/add":
-                ok, message = add_task(
-                    username, str(data.get("task", ""))
-                )
-                json_response(self, {
-                    "success": ok, "message": message
-                })
-                return
-
-            if path == "/api/task/complete":
-                complete_task(
-                    username, int(data.get("id", 0))
-                )
-                json_response(self, {"success": True})
-                return
-
-            if path == "/api/task/delete":
-                delete_task(
-                    username, int(data.get("id", 0))
-                )
-                json_response(self, {"success": True})
-                return
-
-            if path == "/api/note/add":
-                ok, message = add_note(
-                    username,
-                    str(data.get("title", "")),
-                    str(data.get("content", ""))
-                )
-                json_response(self, {
-                    "success": ok, "message": message
-                })
-                return
-
-            if path == "/api/note/delete":
-                delete_note(
-                    username, int(data.get("id", 0))
-                )
-                json_response(self, {"success": True})
-                return
-
-            if path == "/api/creator":
-                kind = str(data.get("kind", ""))
-                result = creator_tool(kind)
-
-                json_response(self, {"content": result})
-                return
-
-            if path == "/api/summarize":
-                text = str(data.get("text", ""))[:10000]
-
-                result = run_processor({
-                    "action": "summarize",
-                    "text": text
-                })
-
-                json_response(self, {"summary": result})
-                return
-
-            if path == "/api/word-count":
-                text = str(data.get("text", ""))[:10000]
-
-                result = run_processor({
-                    "action": "word_count",
-                    "text": text
-                })
-
-                json_response(self, {"result": result})
-                return
-
-            if path == "/api/history/clear":
-                clear_history(username)
-                json_response(self, {"success": True})
-                return
-
-            json_response(self, {"error": "Not found."}, 404)
-
-        except (ValueError, TypeError, ZeroDivisionError) as error:
-            json_response(self, {"error": str(error)}, 400)
-
-        except Exception:
-            json_response(
-                self, {"error": "Server error. Please try again."}, 500
-            )
-
-
-# ==========================================
-# END OF PART 3
-# ==========================================
-
-
-# ==========================================
-# PART 4A - DRAKEN RED DRAGON INTERFACE
+# DRAKEN AI V3.1 - WEBSITE DASHBOARD
 # ==========================================
 
 HTML = r"""
@@ -999,780 +575,907 @@ HTML = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DRAKEN AI V3.0</title>
-
+<title>draken ai v3.1</title>
 <style>
 *{box-sizing:border-box}
-
-body{
- margin:0;
- background:#080303;
- color:#f5eeee;
- font-family:Arial,sans-serif;
-}
-
-header{
- padding:18px;
- background:linear-gradient(110deg,#190000,#450000,#100000);
- border-bottom:2px solid #ff2020;
- box-shadow:0 0 20px #a00000;
- display:flex;
- justify-content:space-between;
- align-items:center;
-}
-
-.logo{
- font-size:24px;
- font-weight:bold;
- color:#ff2525;
- text-shadow:0 0 15px red;
-}
-
-.logo span{color:white}
-
-.container{
- max-width:1100px;
- margin:auto;
- padding:16px;
-}
-
-.panel{
- background:linear-gradient(145deg,#1b0808,#100505);
- border:1px solid #8b1010;
- border-radius:14px;
- padding:19px;
- margin-bottom:16px;
- box-shadow:0 0 12px #43000055;
-}
-
-button{
- background:linear-gradient(135deg,#d00000,#650000);
- color:white;
- border:1px solid #ff3333;
- padding:12px 16px;
- border-radius:8px;
- cursor:pointer;
- margin:4px;
- font-weight:bold;
-}
-
-button:hover{
- background:#ff1515;
- box-shadow:0 0 15px red;
-}
-
-input,textarea,select{
- width:100%;
- padding:13px;
- margin:8px 0;
- border-radius:8px;
- border:1px solid #9b2222;
- background:#100606;
- color:white;
-}
-
-textarea{min-height:100px}
-
-nav{
- display:flex;
- flex-wrap:wrap;
- gap:5px;
- margin-bottom:18px;
- background:#190606;
- padding:10px;
- border:1px solid #790d0d;
- border-radius:12px;
-}
-
-nav button{flex:1;min-width:90px}
-
-.section{display:none}
-.section.active{display:block}
-
-#chatMessages{
- height:300px;
- overflow:auto;
- background:#0c0303;
- padding:12px;
- border-radius:9px;
-}
-
-.message{
- padding:11px;
- margin:8px;
- border-radius:9px;
- white-space:pre-wrap;
-}
-
-.user{
- background:#590909;
- text-align:right;
-}
-
-.bot{
- background:#271010;
- border-left:3px solid #ff2525;
-}
-
-.stat{
- font-size:28px;
- color:#ff2929;
- font-weight:bold;
- text-shadow:0 0 12px red;
-}
-
-.small{
- color:#b9a0a0;
- font-size:13px;
-}
-
-.list-item{
- padding:12px;
- margin:8px 0;
- background:#251010;
- border-radius:8px;
- white-space:pre-wrap;
-}
-
-.hidden{display:none}
-
-.dragon-banner{
- background:linear-gradient(120deg,#330000,#100303,#5b0000);
- border:1px solid #ff2525;
- padding:25px;
- border-radius:16px;
- box-shadow:0 0 22px #a0000055;
-}
-
-.dragon-icon{
- font-size:55px;
-}
-
-.dashboard-title{
- font-size:28px;
- color:#ff2929;
- text-shadow:0 0 15px #a00000;
-}
-
-.dashboard-grid{
- display:grid;
- grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
- gap:12px;
-}
-
-.dashboard-card{
- background:#1d0808;
- border:1px solid #a51b1b;
- border-radius:12px;
- padding:18px;
-}
-
-.page-heading{
- color:#ff2929;
- border-bottom:1px solid #8b1010;
- padding-bottom:10px;
-}
-
-#toast{
- position:fixed;
- bottom:15px;
- right:15px;
- z-index:20;
- max-width:90%;
-}
-
-@media(max-width:600px){
- .container{padding:10px}
- .logo{font-size:19px}
- header{padding:14px}
- nav button{font-size:12px;padding:10px}
+body{margin:0;background:#090909;color:#eee;font-family:Arial}
+button{background:#d92332;color:white;border:0;padding:12px 18px;border-radius:7px;cursor:pointer}
+input{width:100%;padding:13px;margin:8px 0;background:#111;color:white;border:1px solid #444;border-radius:7px}
+.auth{max-width:420px;margin:70px auto;padding:25px;background:#151515;border:1px solid #333;border-radius:14px}
+.logo{text-align:center;color:#f33;font-size:30px;font-weight:bold}
+.auth button{width:100%;margin-top:10px}
+.hidden{display:none!important}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:230px;background:#111;padding:20px}
+.nav{padding:13px;cursor:pointer;color:#bbb;border-radius:7px}
+.nav:hover,.nav.active{background:#301010;color:#f44}
+.main{flex:1;padding:25px;min-width:0}
+.panel{background:#151515;padding:20px;margin-top:18px;border:1px solid #333;border-radius:12px}
+.page{display:none}
+.page.active{display:block}
+.chat{height:300px;overflow:auto;background:#090909;padding:12px}
+.message{padding:12px;margin:8px 0;background:#222;border-radius:8px;overflow-wrap:anywhere}
+.user{border-left:3px solid #e33}
+.ai{border-left:3px solid #777}
+textarea{width:100%;min-height:90px;background:#111;color:white;border:1px solid #444;padding:12px}
+@media(max-width:700px){
+.layout{display:block}
+.sidebar{width:100%}
+.navigation{display:flex;overflow:auto}
+.nav{white-space:nowrap}
+.main{padding:12px}
 }
 </style>
 </head>
-
 <body>
 
-<header>
- <div class="logo">🐉 DRAKEN <span>AI V3.0</span></div>
- <div id="profileName">Guest</div>
-</header>
+<section id="authScreen" class="auth">
+<div class="logo">🐉 draken ai</div>
+<h2 id="authTitle">Login to draken ai</h2>
 
-<div class="container">
+<input id="username" placeholder="Username" autocomplete="username">
+<input id="password" type="password" placeholder="Password" autocomplete="current-password">
 
-<!-- LOGIN AND REGISTRATION -->
+<button id="authButton" onclick="authenticate()">Login</button>
 
-<div id="auth" class="panel">
- <h1 class="dashboard-title">DRAKEN AI</h1>
- <h2>Welcome to the Dragon System</h2>
- <p class="small">Your independent Drakenjr assistant</p>
+<p id="authMessage"></p>
+<p>
+<button onclick="toggleAuth()" style="background:#333">
+Create account / Back to login
+</button>
+</p>
+</section>
 
- <form onsubmit="authSubmit(event)">
-  <input id="username" placeholder="Username" required>
-  <input id="password" type="password"
-         placeholder="Password" required>
-  <button id="authButton" type="submit">LOGIN</button>
- </form>
+<div id="application" class="layout hidden">
 
- <p id="authMessage"></p>
+<aside class="sidebar">
+<h2 style="color:#f33">🐉 draken ai</h2>
+<p style="color:#aaa">Assistant: drakenjr</p>
 
- <button onclick="showAuth('login')">Login</button>
- <button onclick="showAuth('register')">Register</button>
+<div class="navigation">
+<div class="nav active" onclick="showPage('home',this)">Home</div>
+<div class="nav" onclick="showPage('chat',this)">AI Chat</div>
+<div class="nav" onclick="showPage('agents',this)">AI Agents</div>
+<div class="nav" onclick="showPage('creator',this)">Creator Studio</div>
+<div class="nav" onclick="showPage('knowledge',this)">Knowledge Center</div>
+<div class="nav" onclick="showPage('tools',this)">Smart Tools</div>
+<div class="nav" onclick="showPage('projects',this)">Project Manager</div>
+<div class="nav" onclick="showPage('account',this)">Account</div>
 </div>
 
-<!-- MAIN APPLICATION -->
+<button onclick="logout()" style="margin-top:20px">Logout</button>
+</aside>
 
-<div id="app" style="display:none">
+<main class="main">
+<h2 id="pageTitle">Dashboard</h2>
+<p id="welcome"></p>
 
-<nav>
- <button onclick="navigate('home')">Home</button>
- <button onclick="navigate('chat')">Chat</button>
- <button onclick="navigate('calculator')">Calculator</button>
- <button onclick="navigate('creator')">Creator</button>
- <button onclick="navigate('tasks')">Tasks</button>
- <button onclick="navigate('notes')">Notes</button>
- <button onclick="navigate('processors')">Processors</button>
- <button onclick="navigate('history')">History</button>
- <button onclick="navigate('account')">Account</button>
-</nav>
-
-<!-- RED DRAGON DASHBOARD -->
-
-<section id="home" class="section active">
-
- <div class="dragon-banner">
-  <div class="dragon-icon">🐉</div>
-  <h1 class="dashboard-title">DRAKEN AI</h1>
-  <h2>Welcome, <span id="welcomeName">Dragon</span></h2>
-  <p>Your power. Your intelligence. Your Drakenjr.</p>
-  <p class="small">RED DRAGON SYSTEM | VERSION 3.0</p>
- </div>
-
- <br>
-
- <div class="dashboard-grid">
-
-  <div class="dashboard-card">
-   <h3>CPU CORES</h3>
-   <div class="stat" id="cpuStat">--</div>
-  </div>
-
-  <div class="dashboard-card">
-   <h3>WORKERS</h3>
-   <div class="stat" id="workerStat">--</div>
-  </div>
-
-  <div class="dashboard-card">
-   <h3>AI STATUS</h3>
-   <div class="stat">READY</div>
-  </div>
-
-  <div class="dashboard-card">
-   <h3>VERSION</h3>
-   <div class="stat">3.0</div>
-  </div>
-
- </div>
-
- <br>
-
- <div class="panel">
-  <h2 class="page-heading">DRAGON COMMAND CENTER</h2>
-  <button onclick="navigate('chat')">Open Drakenjr</button>
-  <button onclick="navigate('calculator')">Calculator</button>
-  <button onclick="navigate('creator')">Creator Studio</button>
-  <button onclick="navigate('processors')">Processor Center</button>
- </div>
-
- <div class="panel">
-  <h3 class="page-heading">SYSTEM INFORMATION</h3>
-  <p>Assistant: Drakenjr</p>
-  <p>Platform: DRAKEN AI V3.0</p>
-  <p>Theme: Red Dragon</p>
-  <p>Mode: Local Offline Interface</p>
- </div>
-
+<section id="home" class="page active">
+<div class="panel">
+<h2>Welcome to draken ai v3.1</h2>
+<h3>Meet drakenjr 🐉</h3>
+<p>Your workspace for learning, creating and productivity.</p>
+</div>
 </section>
 
-<!-- CHAT -->
-
-<section id="chat" class="section">
- <div class="panel">
-  <h2 class="page-heading">DRKENJR CHAT</h2>
-  <div id="chatMessages"></div>
-
-  <form onsubmit="sendChat(event)">
-   <input id="chatInput"
-          placeholder="Talk to Drakenjr..."
-          required>
-   <button type="submit">SEND</button>
-  </form>
- </div>
+<section id="chat" class="page">
+<div class="panel">
+<h2>Chat with drakenjr</h2>
+<div id="chatBox" class="chat"></div>
+<textarea id="chatInput" placeholder="Message drakenjr..."></textarea>
+<button onclick="sendMessage()">Send</button>
+</div>
 </section>
 
-<!-- CALCULATOR -->
-
-<section id="calculator" class="section">
- <div class="panel">
-  <h2 class="page-heading">DRAGON CALCULATOR</h2>
-  <input id="calcInput"
-         placeholder="Example: (25+15)*2">
-  <button onclick="doCalculate()">CALCULATE</button>
-  <h3 id="calcResult"></h3>
- </div>
+<section id="agents" class="page">
+<div class="panel">
+<h2>Multi-Agent System</h2>
+<p>Coding · Learning · Writing · Research · Analysis · Project</p>
+<p>Agent orchestration is still under development.</p>
+</div>
 </section>
 
-<!-- CREATOR -->
-
-<section id="creator" class="section">
- <div class="panel">
-  <h2 class="page-heading">CREATOR STUDIO</h2>
-
-  <select id="creatorType">
-   <option value="python">Python Template</option>
-   <option value="html">HTML Template</option>
-  </select>
-
-  <button onclick="generateCode()">GENERATE CODE</button>
-  <textarea id="creatorOutput"
-            placeholder="Generated code appears here"></textarea>
-  <button onclick="copyCreator()">COPY CODE</button>
- </div>
+<section id="creator" class="page">
+<div class="panel">
+<h2>Creator Studio</h2>
+<p>Multi-file project creation will be connected in a later phase.</p>
+</div>
 </section>
 
-<!-- TASKS -->
-
-<section id="tasks" class="section">
- <div class="panel">
-  <h2 class="page-heading">TASK COMMAND CENTER</h2>
-
-  <form onsubmit="addTaskUI(event)">
-   <input id="taskInput"
-          placeholder="Enter a new task"
-          required>
-   <button type="submit">ADD TASK</button>
-  </form>
-
-  <div id="taskList"></div>
- </div>
+<section id="knowledge" class="page">
+<div class="panel">
+<h2>Knowledge Center</h2>
+<p>Document processing will be connected in a later phase.</p>
+</div>
 </section>
 
-<!-- NOTES -->
-
-<section id="notes" class="section">
- <div class="panel">
-  <h2 class="page-heading">PERSONAL NOTES</h2>
-
-  <input id="noteTitle" placeholder="Note title">
-  <textarea id="noteContent"
-            placeholder="Write your note"></textarea>
-
-  <button onclick="addNoteUI(event)">SAVE NOTE</button>
-
-  <div id="noteList"></div>
- </div>
+<section id="tools" class="page">
+<div class="panel">
+<h2>Calculator</h2>
+<input id="calcInput" placeholder="Example: 25 * 4">
+<button onclick="calculate()">Calculate</button>
+<p id="calcResult"></p>
+</div>
+<div class="panel">
+<h2>Word Counter</h2>
+<textarea id="wordInput"></textarea>
+<button onclick="countWords()">Count</button>
+<p id="wordResult"></p>
+</div>
 </section>
 
-<!-- PROCESSORS -->
-
-<section id="processors" class="section">
- <div class="panel">
-  <h2 class="page-heading">MULTI-PROCESSOR CENTER</h2>
-
-  <div class="dashboard-grid">
-   <div class="dashboard-card">
-    <h3>CPU CORES</h3>
-    <div class="stat" id="processorCPU">--</div>
-   </div>
-
-   <div class="dashboard-card">
-    <h3>WORKERS</h3>
-    <div class="stat" id="processorWorkers">--</div>
-   </div>
-  </div>
-
-  <h3>TEXT PROCESSOR</h3>
-  <textarea id="processorText"
-            placeholder="Enter text to process"></textarea>
-
-  <button onclick="processText('summarize')">SUMMARIZE</button>
-  <button onclick="processText('count')">COUNT WORDS</button>
-
-  <pre id="processorResult"></pre>
- </div>
+<section id="projects" class="page">
+<div class="panel">
+<h2>Project Manager</h2>
+<p>Project planning is under development.</p>
+</div>
 </section>
 
-<!-- HISTORY -->
-
-<section id="history" class="section">
- <div class="panel">
-  <h2 class="page-heading">CHAT HISTORY</h2>
-
-  <button onclick="loadHistory()">REFRESH</button>
-  <button onclick="clearHistory()">CLEAR HISTORY</button>
-
-  <div id="historyList"></div>
- </div>
+<section id="account" class="page">
+<div class="panel">
+<h2>Account</h2>
+<p id="accountInfo"></p>
+</div>
 </section>
-
-<!-- ACCOUNT -->
-
-<section id="account" class="section">
- <div class="panel">
-  <h2 class="page-heading">ACCOUNT SETTINGS</h2>
-
-  <p>Username: <b id="accountName"></b></p>
-  <p>Role: <b id="accountRole"></b></p>
-  <p>Assistant: Drakenjr</p>
-  <p>Version: DRAKEN AI V3.0</p>
-
-  <button onclick="logout()">LOGOUT</button>
- </div>
-</section>
-
+</main>
 </div>
 
-<div id="toast" class="panel hidden"></div>
+<script>
+let registerMode=false;
 
-</div>
+function toggleAuth(){
+ registerMode=!registerMode;
+ document.getElementById('authTitle').textContent=
+  registerMode?'Create draken ai account':'Login to draken ai';
+ document.getElementById('authButton').textContent=
+  registerMode?'Register':'Login';
+ document.getElementById('password').value='';
+ document.getElementById('authMessage').textContent='';
+}
+
+async function authenticate(){
+ const username=document.getElementById('username').value.trim();
+ const password=document.getElementById('password').value;
+ const message=document.getElementById('authMessage');
+
+ if(!username||!password){
+  message.textContent='Enter your username and password.';
+  return;
+ }
+
+ const endpoint=registerMode?'/api/register':'/api/login';
+
+ try{
+  const response=await fetch(endpoint,{
+   method:'POST',
+   credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({username,password})
+  });
+
+  const data=await response.json();
+
+  if(!response.ok){
+   message.textContent=data.error||'Request failed.';
+   return;
+  }
+
+  if(registerMode){
+   message.textContent='Account created! Please log in.';
+   toggleAuth();
+   return;
+  }
+
+  await loadApplication();
+
+ }catch(error){
+  message.textContent='Connection error. Please try again.';
+ }
+}
+
+async function loadApplication(){
+ const response=await fetch('/api/me',{credentials:'same-origin'});
+ if(!response.ok)return;
+
+ const user=await response.json();
+
+ document.getElementById('authScreen').classList.add('hidden');
+ document.getElementById('application').classList.remove('hidden');
+ document.getElementById('welcome').textContent=
+  'Welcome, '+user.username+' | Role: '+user.role;
+ document.getElementById('accountInfo').textContent=
+  'Username: '+user.username+' | Role: '+user.role;
+}
+
+async function checkLogin(){
+ try{
+  const response=await fetch('/api/me',{credentials:'same-origin'});
+  if(response.ok)await loadApplication();
+ }catch(error){}
+}
+
+async function logout(){
+ await fetch('/api/logout',{
+  method:'POST',
+  credentials:'same-origin',
+  headers:{'Content-Type':'application/json'},
+  body:'{}'
+ });
+ document.getElementById('application').classList.add('hidden');
+ document.getElementById('authScreen').classList.remove('hidden');
+ document.getElementById('password').value='';
+}
+
+function showPage(id,element){
+ document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+ document.getElementById(id).classList.add('active');
+ document.querySelectorAll('.nav').forEach(n=>n.classList.remove('active'));
+ element.classList.add('active');
+ document.getElementById('pageTitle').textContent=element.textContent;
+}
+
+async function sendMessage(){
+ const input=document.getElementById('chatInput');
+ const message=input.value.trim();
+ if(!message)return;
+
+ addMessage(message,'user');
+ input.value='';
+
+ try{
+  const response=await fetch('/api/chat',{
+   method:'POST',
+   credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({message})
+  });
+  const data=await response.json();
+  addMessage(data.answer||data.error||'No response','ai');
+ }catch(error){
+  addMessage('Connection error.','ai');
+ }
+}
+
+function addMessage(text,type){
+ const box=document.getElementById('chatBox');
+ const item=document.createElement('div');
+ item.className='message '+type;
+ item.textContent=text;
+ box.appendChild(item);
+ box.scrollTop=box.scrollHeight;
+}
+
+async function calculate(){
+ const expression=document.getElementById('calcInput').value;
+ const response=await fetch('/api/calculate',{
+  method:'POST',
+  credentials:'same-origin',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({expression})
+ });
+ const data=await response.json();
+ document.getElementById('calcResult').textContent=
+  data.result||data.error||'Unavailable';
+}
+
+async function countWords(){
+ const content=document.getElementById('wordInput').value;
+ const response=await fetch('/api/word-count',{
+  method:'POST',
+  credentials:'same-origin',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({content})
+ });
+ const data=await response.json();
+ document.getElementById('wordResult').textContent=
+  data.words+' words | '+data.characters+' characters';
+}
+
+checkLogin();
+</script>
 </body>
 </html>
 """
+HTML = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>draken ai v3.1</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#090909;color:#eee;font-family:Arial}
+button{background:#d92332;color:white;border:0;padding:12px 18px;border-radius:7px;cursor:pointer}
+input{width:100%;padding:13px;margin:8px 0;background:#111;color:white;border:1px solid #444;border-radius:7px}
+.auth{max-width:420px;margin:70px auto;padding:25px;background:#151515;border:1px solid #333;border-radius:14px}
+.logo{text-align:center;color:#f33;font-size:30px;font-weight:bold}
+.auth button{width:100%;margin-top:10px}
+.hidden{display:none!important}
+.layout{display:flex;min-height:100vh}
+.sidebar{width:230px;background:#111;padding:20px}
+.nav{padding:13px;cursor:pointer;color:#bbb;border-radius:7px}
+.nav:hover,.nav.active{background:#301010;color:#f44}
+.main{flex:1;padding:25px;min-width:0}
+.panel{background:#151515;padding:20px;margin-top:18px;border:1px solid #333;border-radius:12px}
+.page{display:none}
+.page.active{display:block}
+.chat{height:300px;overflow:auto;background:#090909;padding:12px}
+.message{padding:12px;margin:8px 0;background:#222;border-radius:8px;overflow-wrap:anywhere}
+.user{border-left:3px solid #e33}
+.ai{border-left:3px solid #777}
+textarea{width:100%;min-height:90px;background:#111;color:white;border:1px solid #444;padding:12px}
+@media(max-width:700px){
+.layout{display:block}
+.sidebar{width:100%}
+.navigation{display:flex;overflow:auto}
+.nav{white-space:nowrap}
+.main{padding:12px}
+}
+</style>
+</head>
+<body>
 
-# ==========================================
-# END OF PART 4A
-# ==========================================
+<section id="authScreen" class="auth">
+<div class="logo">🐉 draken ai</div>
+<h2 id="authTitle">Login to draken ai</h2>
 
-# ==========================================
-# PART 4B - DRAKENJR JAVASCRIPT
-# ==========================================
+<input id="username" placeholder="Username" autocomplete="username">
+<input id="password" type="password" placeholder="Password" autocomplete="current-password">
 
-HTML += r"""
+<button id="authButton" onclick="authenticate()">Login</button>
+
+<p id="authMessage"></p>
+<p>
+<button onclick="toggleAuth()" style="background:#333">
+Create account / Back to login
+</button>
+</p>
+</section>
+
+<div id="application" class="layout hidden">
+
+<aside class="sidebar">
+<h2 style="color:#f33">🐉 draken ai</h2>
+<p style="color:#aaa">Assistant: drakenjr</p>
+
+<div class="navigation">
+<div class="nav active" onclick="showPage('home',this)">Home</div>
+<div class="nav" onclick="showPage('chat',this)">AI Chat</div>
+<div class="nav" onclick="showPage('agents',this)">AI Agents</div>
+<div class="nav" onclick="showPage('creator',this)">Creator Studio</div>
+<div class="nav" onclick="showPage('knowledge',this)">Knowledge Center</div>
+<div class="nav" onclick="showPage('tools',this)">Smart Tools</div>
+<div class="nav" onclick="showPage('projects',this)">Project Manager</div>
+<div class="nav" onclick="showPage('account',this)">Account</div>
+</div>
+
+<button onclick="logout()" style="margin-top:20px">Logout</button>
+</aside>
+
+<main class="main">
+<h2 id="pageTitle">Dashboard</h2>
+<p id="welcome"></p>
+
+<section id="home" class="page active">
+<div class="panel">
+<h2>Welcome to draken ai v3.1</h2>
+<h3>Meet drakenjr 🐉</h3>
+<p>Your workspace for learning, creating and productivity.</p>
+</div>
+</section>
+
+<section id="chat" class="page">
+<div class="panel">
+<h2>Chat with drakenjr</h2>
+<div id="chatBox" class="chat"></div>
+<textarea id="chatInput" placeholder="Message drakenjr..."></textarea>
+<button onclick="sendMessage()">Send</button>
+</div>
+</section>
+
+<section id="agents" class="page">
+<div class="panel">
+<h2>Multi-Agent System</h2>
+<p>Coding · Learning · Writing · Research · Analysis · Project</p>
+<p>Agent orchestration is still under development.</p>
+</div>
+</section>
+
+<section id="creator" class="page">
+<div class="panel">
+<h2>Creator Studio</h2>
+<p>Multi-file project creation will be connected in a later phase.</p>
+</div>
+</section>
+
+<section id="knowledge" class="page">
+<div class="panel">
+<h2>Knowledge Center</h2>
+<p>Document processing will be connected in a later phase.</p>
+</div>
+</section>
+
+<section id="tools" class="page">
+<div class="panel">
+<h2>Calculator</h2>
+<input id="calcInput" placeholder="Example: 25 * 4">
+<button onclick="calculate()">Calculate</button>
+<p id="calcResult"></p>
+</div>
+<div class="panel">
+<h2>Word Counter</h2>
+<textarea id="wordInput"></textarea>
+<button onclick="countWords()">Count</button>
+<p id="wordResult"></p>
+</div>
+</section>
+
+<section id="projects" class="page">
+<div class="panel">
+<h2>Project Manager</h2>
+<p>Project planning is under development.</p>
+</div>
+</section>
+
+<section id="account" class="page">
+<div class="panel">
+<h2>Account</h2>
+<p id="accountInfo"></p>
+</div>
+</section>
+</main>
+</div>
+
 <script>
-let authMode = "login";
+let registerMode=false;
 
-async function api(path, data) {
-    const options = {credentials:"same-origin"};
-
-    if (data !== undefined) {
-        options.method = "POST";
-        options.headers = {"Content-Type":"application/json"};
-        options.body = JSON.stringify(data);
-    }
-
-    const response = await fetch(path, options);
-    const result = await response.json();
-
-    if (!response.ok) {
-        throw new Error(result.error || "Request failed");
-    }
-
-    return result;
+function toggleAuth(){
+ registerMode=!registerMode;
+ document.getElementById('authTitle').textContent=
+  registerMode?'Create draken ai account':'Login to draken ai';
+ document.getElementById('authButton').textContent=
+  registerMode?'Register':'Login';
+ document.getElementById('password').value='';
+ document.getElementById('authMessage').textContent='';
 }
 
-function notify(message) {
-    const box = document.getElementById("toast");
-    box.textContent = message;
-    box.classList.remove("hidden");
-    setTimeout(() => box.classList.add("hidden"), 2500);
+async function authenticate(){
+ const username=document.getElementById('username').value.trim();
+ const password=document.getElementById('password').value;
+ const message=document.getElementById('authMessage');
+
+ if(!username||!password){
+  message.textContent='Enter your username and password.';
+  return;
+ }
+
+ const endpoint=registerMode?'/api/register':'/api/login';
+
+ try{
+  const response=await fetch(endpoint,{
+   method:'POST',
+   credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({username,password})
+  });
+
+  const data=await response.json();
+
+  if(!response.ok){
+   message.textContent=data.error||'Request failed.';
+   return;
+  }
+
+  if(registerMode){
+   message.textContent='Account created! Please log in.';
+   toggleAuth();
+   return;
+  }
+
+  await loadApplication();
+
+ }catch(error){
+  message.textContent='Connection error. Please try again.';
+ }
 }
 
-function showAuth(mode) {
-    authMode = mode;
-    document.getElementById("authButton").textContent =
-        mode === "login" ? "LOGIN" : "CREATE ACCOUNT";
-    document.getElementById("authMessage").textContent = "";
+async function loadApplication(){
+ const response=await fetch('/api/me',{credentials:'same-origin'});
+ if(!response.ok)return;
+
+ const user=await response.json();
+
+ document.getElementById('authScreen').classList.add('hidden');
+ document.getElementById('application').classList.remove('hidden');
+ document.getElementById('welcome').textContent=
+  'Welcome, '+user.username+' | Role: '+user.role;
+ document.getElementById('accountInfo').textContent=
+  'Username: '+user.username+' | Role: '+user.role;
 }
 
-async function authSubmit(event) {
-    event.preventDefault();
-
-    const username = document.getElementById("username").value.trim();
-    const password = document.getElementById("password").value;
-
-    try {
-        if (authMode === "register") {
-            const result = await api("/api/register", {username,password});
-            notify(result.message || "Registration successful");
-            showAuth("login");
-        } else {
-            await api("/api/login", {username,password});
-            await loadApplication();
-        }
-    } catch (error) {
-        document.getElementById("authMessage").textContent = error.message;
-    }
+async function checkLogin(){
+ try{
+  const response=await fetch('/api/me',{credentials:'same-origin'});
+  if(response.ok)await loadApplication();
+ }catch(error){}
 }
 
-async function loadApplication() {
-    try {
-        const user = await api("/api/me");
-
-        document.getElementById("auth").style.display = "none";
-        document.getElementById("app").style.display = "block";
-
-        const username = user.username || "Member";
-        const role = user.role || "MEMBER";
-
-        document.getElementById("profileName").textContent = username;
-        document.getElementById("welcomeName").textContent = username;
-        document.getElementById("accountName").textContent = username;
-        document.getElementById("accountRole").textContent = role;
-
-        loadSystem();
-    } catch (error) {
-        document.getElementById("auth").style.display = "block";
-        document.getElementById("app").style.display = "none";
-    }
+async function logout(){
+ await fetch('/api/logout',{
+  method:'POST',
+  credentials:'same-origin',
+  headers:{'Content-Type':'application/json'},
+  body:'{}'
+ });
+ document.getElementById('application').classList.add('hidden');
+ document.getElementById('authScreen').classList.remove('hidden');
+ document.getElementById('password').value='';
 }
 
-function navigate(name) {
-    document.querySelectorAll(".section").forEach(section => {
-        section.classList.remove("active");
-    });
-
-    const section = document.getElementById(name);
-    if (section) section.classList.add("active");
-
-    if (name === "tasks") loadTasks();
-    if (name === "notes") loadNotes();
-    if (name === "history") loadHistory();
-    if (name === "processors") loadSystem();
+function showPage(id,element){
+ document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+ document.getElementById(id).classList.add('active');
+ document.querySelectorAll('.nav').forEach(n=>n.classList.remove('active'));
+ element.classList.add('active');
+ document.getElementById('pageTitle').textContent=element.textContent;
 }
 
-async function logout() {
-    try {
-        await api("/api/logout", {});
-    } catch (error) {}
+async function sendMessage(){
+ const input=document.getElementById('chatInput');
+ const message=input.value.trim();
+ if(!message)return;
 
-    location.reload();
+ addMessage(message,'user');
+ input.value='';
+
+ try{
+  const response=await fetch('/api/chat',{
+   method:'POST',
+   credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({message})
+  });
+  const data=await response.json();
+  addMessage(data.answer||data.error||'No response','ai');
+ }catch(error){
+  addMessage('Connection error.','ai');
+ }
 }
 
-async function sendChat(event) {
-    event.preventDefault();
-
-    const input = document.getElementById("chatInput");
-    const message = input.value.trim();
-    if (!message) return;
-
-    const area = document.getElementById("chatMessages");
-
-    const user = document.createElement("div");
-    user.className = "message user";
-    user.textContent = message;
-    area.appendChild(user);
-
-    input.value = "";
-
-    const bot = document.createElement("div");
-    bot.className = "message bot";
-    bot.textContent = "Drakenjr is thinking...";
-    area.appendChild(bot);
-
-    try {
-        const result = await api("/api/chat", {message});
-        bot.textContent = result.answer || "No response received.";
-    } catch (error) {
-        bot.textContent = error.message;
-    }
-
-    area.scrollTop = area.scrollHeight;
+function addMessage(text,type){
+ const box=document.getElementById('chatBox');
+ const item=document.createElement('div');
+ item.className='message '+type;
+ item.textContent=text;
+ box.appendChild(item);
+ box.scrollTop=box.scrollHeight;
 }
 
-async function doCalculate() {
-    try {
-        const expression = document.getElementById("calcInput").value;
-        const result = await api("/api/calculate", {expression});
-        document.getElementById("calcResult").textContent =
-            "Result: " + result.result;
-    } catch (error) {
-        notify(error.message);
-    }
+async function calculate(){
+ const expression=document.getElementById('calcInput').value;
+ const response=await fetch('/api/calculate',{
+  method:'POST',
+  credentials:'same-origin',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({expression})
+ });
+ const data=await response.json();
+ document.getElementById('calcResult').textContent=
+  data.result||data.error||'Unavailable';
 }
 
-async function generateCode() {
-    try {
-        const kind = document.getElementById("creatorType").value;
-        const result = await api("/api/creator", {kind});
-        document.getElementById("creatorOutput").value =
-            result.code || result.content || "";
-    } catch (error) {
-        notify(error.message);
-    }
+async function countWords(){
+ const content=document.getElementById('wordInput').value;
+ const response=await fetch('/api/word-count',{
+  method:'POST',
+  credentials:'same-origin',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({content})
+ });
+ const data=await response.json();
+ document.getElementById('wordResult').textContent=
+  data.words+' words | '+data.characters+' characters';
 }
 
-function copyCreator() {
-    const output = document.getElementById("creatorOutput");
-    navigator.clipboard.writeText(output.value)
-        .then(() => notify("Copied"))
-        .catch(() => notify("Copy unavailable"));
-}
-
-async function addTaskUI(event) {
-    event.preventDefault();
-
-    const input = document.getElementById("taskInput");
-
-    try {
-        await api("/api/task/add", {task:input.value});
-        input.value = "";
-        loadTasks();
-        notify("Task added");
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function loadTasks() {
-    try {
-        const result = await api("/api/tasks");
-        const area = document.getElementById("taskList");
-        area.replaceChildren();
-
-        (result.tasks || []).forEach(task => {
-            const item = document.createElement("div");
-            item.className = "list-item";
-
-            const label = document.createElement("span");
-            label.textContent = task.task || "";
-
-            const complete = document.createElement("button");
-            complete.textContent = "Complete";
-            complete.onclick = async () => {
-                await api("/api/task/complete", {id:task.id});
-                loadTasks();
-            };
-
-            const remove = document.createElement("button");
-            remove.textContent = "Delete";
-            remove.onclick = async () => {
-                await api("/api/task/delete", {id:task.id});
-                loadTasks();
-            };
-
-            item.append(label, complete, remove);
-            area.appendChild(item);
-        });
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function addNoteUI(event) {
-    event.preventDefault();
-
-    try {
-        await api("/api/note/add", {
-            title:document.getElementById("noteTitle").value,
-            content:document.getElementById("noteContent").value
-        });
-
-        document.getElementById("noteTitle").value = "";
-        document.getElementById("noteContent").value = "";
-        loadNotes();
-        notify("Note saved");
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function loadNotes() {
-    try {
-        const result = await api("/api/notes");
-        const area = document.getElementById("noteList");
-        area.replaceChildren();
-
-        (result.notes || []).forEach(note => {
-            const item = document.createElement("div");
-            item.className = "list-item";
-            item.textContent =
-                (note.title || "Note") + ": " + (note.content || "");
-            area.appendChild(item);
-        });
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function loadHistory() {
-    try {
-        const result = await api("/api/history");
-        const area = document.getElementById("historyList");
-        area.replaceChildren();
-
-        (result.history || []).forEach(entry => {
-            const item = document.createElement("div");
-            item.className = "list-item";
-            item.textContent =
-                "You: " + (entry.question || "") +
-                "\nDrakenjr: " + (entry.answer || "");
-            area.appendChild(item);
-        });
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function clearHistory() {
-    if (!confirm("Clear chat history?")) return;
-
-    try {
-        await api("/api/history/clear", {});
-        loadHistory();
-        notify("History cleared");
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function loadSystem() {
-    try {
-        const result = await api("/api/system");
-
-        document.getElementById("cpuStat").textContent = result.cpu_cores;
-        document.getElementById("workerStat").textContent = result.workers;
-        document.getElementById("processorCPU").textContent = result.cpu_cores;
-        document.getElementById("processorWorkers").textContent = result.workers;
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-async function processText(action) {
-    const text = document.getElementById("processorText").value;
-
-    try {
-        const path = action === "summarize"
-            ? "/api/summarize"
-            : "/api/word-count";
-
-        const result = await api(path, {text});
-
-        document.getElementById("processorResult").textContent =
-            action === "summarize"
-                ? result.summary
-                : JSON.stringify(result.result);
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-window.addEventListener("DOMContentLoaded", loadApplication);
+checkLogin();
 </script>
 </body>
 </html>
 """
 
-# ==========================================
-# END OF PART 4
-# ==========================================
+print("draken ai v3.1 dashboard loaded")
 
 
 # ==========================================
-# PART 5 - DRAKEN AI V3.0 STARTUP
+# DRAKEN AI V3.1 - BACKEND API
 # ==========================================
 
-from http.cookies import SimpleCookie
-import threading
+class DrakenHandler(BaseHTTPRequestHandler):
+
+    def send_json(self, data, status=200, cookie=None):
+        body = json.dumps(data).encode("utf-8")
+
+        self.send_response(status)
+        self.send_header(
+            "Content-Type",
+            "application/json; charset=utf-8"
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_html(self):
+        body = HTML.encode("utf-8")
+
+        self.send_response(200)
+        self.send_header(
+            "Content-Type",
+            "text/html; charset=utf-8"
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+
+            if length < 0 or length > 100000:
+                return None
+
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+
+    def get_token(self):
+        cookie = SimpleCookie()
+
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+            return cookie["draken_session"].value
+        except (KeyError, Exception):
+            return None
+
+    def get_current_session(self):
+        return get_session(self.get_token())
+
+    def get_user(self):
+        return self.get_current_session()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+
+        if path == "/":
+            self.send_html()
+            return
+
+        session = self.get_current_session()
+
+        if path.startswith("/api/") and not session:
+            self.send_json(
+                {"error": "Please log in first."},
+                401
+            )
+            return
+
+        if path == "/api/me":
+            self.send_json({
+                "username": session["username"],
+                "role": session["role"],
+                "app": APP_NAME,
+                "version": VERSION
+            })
+            return
+
+        if path == "/api/history":
+            self.send_json({
+                "history": get_history(session["username"])
+            })
+            return
+
+        if path == "/api/tasks":
+            self.send_json({
+                "tasks": get_tasks(session["username"])
+            })
+            return
+
+        if path == "/api/notes":
+            self.send_json({
+                "notes": get_notes(session["username"])
+            })
+            return
+
+        if path == "/api/system":
+            if not require_boss(session):
+                self.send_json({"error": "BOSS permission required."}, 403)
+                return
+
+            self.send_json(run_processor("system"))
+            return
+
+        self.send_json({"error": "API route not found."}, 404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        data = self.read_json()
+
+        if data is None or not isinstance(data, dict):
+            self.send_json({"error": "Invalid request data."}, 400)
+            return
+
+        if path == "/api/register":
+            username = str(data.get("username", ""))
+            password = str(data.get("password", ""))
+
+            success, result = create_user(username, password)
+
+            if not success:
+                self.send_json({"error": result}, 400)
+                return
+
+            self.send_json({
+                "success": True,
+                "role": result,
+                "message": "Account created. Please log in."
+            })
+            return
+
+        if path == "/api/login":
+            username = str(data.get("username", ""))
+            password = str(data.get("password", ""))
+
+            success, result = login_user(username, password)
+
+            if not success:
+                self.send_json({"error": result}, 401)
+                return
+
+            secure = "; Secure" if (
+                self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            ) else ""
+
+            cookie = (
+                f"draken_session={result}; Path=/; "
+                f"HttpOnly; SameSite=Lax; Max-Age={SESSION_LIFETIME}"
+                + secure
+            )
+
+            self.send_json(
+                {"success": True, "message": "Login successful."},
+                cookie=cookie
+            )
+            return
+
+        if path == "/api/logout":
+            logout_user(self.get_token())
+
+            self.send_json(
+                {"success": True},
+                cookie="draken_session=; Path=/; HttpOnly; "
+                       "SameSite=Lax; Max-Age=0"
+            )
+            return
+
+        session = self.get_current_session()
+
+        if not session:
+            self.send_json({"error": "Please log in first."}, 401)
+            return
+
+        username = session["username"]
+
+        if path == "/api/chat":
+            message = str(data.get("message", ""))[:10000]
+            answer = drakenjr_reply(message, username)
+
+            save_history(username, message, answer)
+
+            self.send_json({"answer": answer})
+            return
+
+        if path == "/api/calculate":
+            expression = str(data.get("expression", ""))[:500]
+
+            self.send_json({
+                "result": safe_calculate(expression)
+            })
+            return
+
+        if path == "/api/word-count":
+            content = str(data.get("content", ""))[:50000]
+
+            result = run_processor("word_count", content)
+            self.send_json(result)
+            return
+
+        if path == "/api/summarize":
+            content = str(data.get("content", ""))[:50000]
+
+            result = run_processor("summarize", content)
+            self.send_json(result)
+            return
+
+        if path == "/api/task/add":
+            success, result = add_task(
+                username,
+                str(data.get("task", ""))
+            )
+
+            self.send_json({
+                "success": success,
+                "result": result
+            }, 200 if success else 400)
+            return
+
+        if path == "/api/task/complete":
+            success = complete_task(
+                username,
+                int(data.get("id", 0))
+            )
+
+            self.send_json({"success": success})
+            return
+
+        if path == "/api/task/delete":
+            success = delete_task(
+                username,
+                int(data.get("id", 0))
+            )
+
+            self.send_json({"success": success})
+            return
+
+        if path == "/api/note/add":
+            success, result = add_note(
+                username,
+                str(data.get("title", "")),
+                str(data.get("content", ""))
+            )
+
+            self.send_json({
+                "success": success,
+                "result": result
+            }, 200 if success else 400)
+            return
+
+        if path == "/api/note/delete":
+            success = delete_note(
+                username,
+                int(data.get("id", 0))
+            )
+
+            self.send_json({"success": success})
+            return
+
+        if path == "/api/history/clear":
+            clear_history(username)
+            self.send_json({"success": True})
+            return
+
+        self.send_json({"error": "API route not found."}, 404)
+
+    def log_message(self, format, *args):
+        print(
+            "[draken ai]",
+            self.address_string(),
+            format % args
+        )
+
+
+print("draken ai v3.1 backend API loaded")
+
+
+# ==========================================
+# DRAKEN AI V3.1 - STARTUP ENGINE
+# ==========================================
 
 def main():
     global EXECUTOR
@@ -1783,31 +1486,37 @@ def main():
     start_processors()
 
     print("\n" + "=" * 45)
-    print("       DRAKEN AI V3.0")
-    print("       Assistant: Drakenjr")
+    print("          draken ai v3.1")
+    print("          Assistant: drakenjr")
     print("=" * 45)
     print("Local address: http://127.0.0.1:8010")
     print("CPU cores:", CPU_COUNT)
     print("Workers:", WORKER_COUNT)
+    print("Database:", DB_FILE)
     print("Press CTRL+C to stop.")
     print("=" * 45)
 
-    server = ThreadingHTTPServer((HOST, PORT), DrakenHandler)
+    server = ThreadingHTTPServer(
+        (HOST, PORT),
+        DrakenHandler
+    )
 
     try:
         server.serve_forever()
+
     except KeyboardInterrupt:
-        print("\nDrakenjr shutting down...")
+        print("\ndrakenjr shutting down...")
+
     finally:
         server.server_close()
 
         if EXECUTOR is not None:
-            EXECUTOR.shutdown(wait=False, cancel_futures=True)
+            EXECUTOR.shutdown(
+                wait=False,
+                cancel_futures=True
+            )
+
 
 if __name__ == "__main__":
     main()
-
-# ==========================================
-# END OF PART 5
-# ==========================================
 
