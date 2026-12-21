@@ -1,4 +1,7 @@
 draken_v3.db
-dragon.db
+*.backup
 __pycache__/
 *.pyc
+.env
+.env.*
+!.env.example
